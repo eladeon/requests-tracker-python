@@ -4,9 +4,11 @@ from datetime import datetime
 from http.client import RemoteDisconnected
 from http.cookiejar import CookieJar
 from time import sleep
+from urllib.parse import parse_qsl, urlsplit
 
 import requests
-from requests import Response, Request
+from requests import PreparedRequest, Response, Request
+from requests.cookies import RequestsCookieJar, create_cookie
 
 from .headers import HeaderFactory, IHeaderFactory
 from .request import RequestSessionContext, WebRequestType, HttpRequestEntry, NetworkHelper
@@ -104,15 +106,15 @@ class WebSession(IWebSession):
             'server_ip_address': server_ip_address
         }
 
-        # in case of HTTP redirects:
-        for history_response in response.history:
-            arguments['response'] = history_response
+        # A redirect is followed by a new request, which is not the one sent first: requests turns a POST answered by a
+        # 301, 302 or 303 into a GET with no body. So each later hop is recorded from the request sent for it.
+        for hop, hop_response in enumerate([*response.history, response]):
+            arguments['response'] = hop_response
+            if hop > 0:
+                arguments['request'] = _as_sent(hop_response.request)
+                arguments['request_cookies'] = _cookies_sent(hop_response.request, session.cookies)
 
             self._request_session_context.append(HttpRequestEntry(**arguments))
-
-        arguments['response'] = response
-
-        self._request_session_context.append(HttpRequestEntry(**arguments))
 
         return response
 
@@ -140,6 +142,37 @@ class WebSession(IWebSession):
 
         req = Request(method='POST', url=url, data=data, headers=merged_headers)
         return self._exec_request(req)
+
+
+def _as_sent(prepared: PreparedRequest) -> Request:
+    """The request requests sent for a redirect hop, in the shape the recorder keeps: its method, address, query and
+    headers, and its form fields when it has a form body. Its cookies are kept apart, as for the first request."""
+    headers = {name: value for name, value in prepared.headers.items() if name.lower() != 'cookie'}
+    body = prepared.body.decode('utf-8') if isinstance(prepared.body, bytes) else prepared.body
+    is_form = headers.get('Content-Type', '').startswith('application/x-www-form-urlencoded')
+    data = dict(parse_qsl(body, keep_blank_values=True)) if body and is_form else {}
+    params = dict(parse_qsl(urlsplit(prepared.url).query, keep_blank_values=True))
+    return Request(method=prepared.method, url=prepared.url, headers=headers, params=params, data=data)
+
+
+def _cookies_sent(prepared: PreparedRequest, session_cookies: CookieJar) -> RequestsCookieJar:
+    """The cookies a redirect hop carried, read from its Cookie header, each with its domain and path from the
+    session's cookie of that name where there is one."""
+    sent = RequestsCookieJar()
+    host = urlsplit(prepared.url).hostname or ''
+    for pair in filter(None, (prepared.headers.get('Cookie') or '').split('; ')):
+        name, _, value = pair.partition('=')
+        known = next((cookie for cookie in session_cookies
+                      if cookie.name == name and _domain_matches(host, cookie.domain)), None)
+        sent.set_cookie(create_cookie(name, value, domain=known.domain if known else host,
+                                      path=known.path if known else '/', secure=bool(known and known.secure)))
+    return sent
+
+
+def _domain_matches(host: str, domain: str) -> bool:
+    """Whether a cookie set for the domain goes to the host: the host is that domain, or one under it."""
+    domain = domain.lstrip('.')
+    return host == domain or host.endswith(f'.{domain}')
 
 
 class WebSessionFactory:
